@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+**Correzione dell'installazione**
+
+- Corretto `addon/config.yaml`: il testo della porta conteneva dei due punti non validi in YAML, quindi Home Assistant non vedeva l'app nello store.
+
 ## 1.0.0
 
 **Prima versione per la casa di Diana e Lorenzo**

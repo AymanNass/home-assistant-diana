@@ -1,5 +1,5 @@
 name: Dashboard Casa Diana
-version: "1.0.0"
+version: "1.0.1"
 slug: dashboard_casa_diana
 description: Dashboard per la casa di Diana e Lorenzo
 url: https://github.com/AymanNass/home-assistant-diana
@@ -15,6 +15,6 @@ panel_title: Casa
 ports:
   3000/tcp: null
 ports_description:
-  3000/tcp: Spenta di default: l'add-on si apre solo dal pannello di Home Assistant (serve il login). Impostala (es. 3000) solo se vuoi aprirla da un tablet senza passare da Home Assistant.
+  3000/tcp: "Spenta di default. L'app si apre solo dal pannello di Home Assistant (serve il login). Impostala (es. 3000) solo se vuoi aprirla da un tablet senza passare da Home Assistant."
 options: {}
 schema: {}
