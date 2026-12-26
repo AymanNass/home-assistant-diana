@@ -1,0 +1,760 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { views as defaultViews } from '../config';
+import { syncSections, withRows } from '../lib/layout';
+import { applyMediaOverride } from '../lib/mediaDevices';
+import { getExportableSettings, applyImportedSettings } from '../settings';
+import type { DashRow, DashView, GlanceButtonConfig, GlanceMetric, MediaTileConfig, NocConfig, NocMetric, NocNode, RoomEntity, TileSize } from '../types';
+
+// Resolve the layout API relative to the app's base path so it works behind
+// HA Ingress (served under /api/hassio_ingress/<token>/) as well as at root.
+const ENDPOINT = `${import.meta.env.BASE_URL}layout`.replace(/\/\/+/g, '/');
+const SIZE_CYCLE: TileSize[] = ['1x1', '2x1', '1x2', '2x2'];
+
+function clone<T>(v: T): T {
+  return typeof structuredClone === 'function'
+    ? structuredClone(v)
+    : JSON.parse(JSON.stringify(v));
+}
+
+/**
+ * A saved layout file reflects the default pages that existed *when it was
+ * saved*. When a new release ships a new built-in special page (e.g. the
+ * shopping/pantry list), that page would otherwise never appear on devices with
+ * an older saved layout unless the user reset everything. So we fold in any
+ * default page whose id is missing from the saved layout AND whose kind is one
+ * of these "system" special pages — never ordinary tile pages, so we don't
+ * resurrect a tile page the user deliberately removed.
+ */
+const INJECTABLE_KINDS: DashView['kind'][] = ['shopping', 'energy'];
+// Kinds that have been retired/hidden: strip them from a saved layout so a
+// device that already persisted the page (e.g. Ricette from 2.7.0) stops
+// showing it once the page is hidden.
+const HIDDEN_KINDS: DashView['kind'][] = ['recipes'];
+function mergeNewDefaultPages(saved: DashView[]): DashView[] {
+  const result = saved.filter((v) => !HIDDEN_KINDS.includes(v.kind));
+  defaultViews.forEach((def, i) => {
+    if (!INJECTABLE_KINDS.includes(def.kind) || result.some((v) => v.id === def.id)) return;
+    // Put the new page where it sits in the default order — right after the page
+    // that precedes it there — instead of tacking it on at the very end of the
+    // sidebar. If that neighbour isn't in the saved layout, fall back to the end.
+    const prevId = i > 0 ? defaultViews[i - 1].id : null;
+    const at = prevId ? result.findIndex((v) => v.id === prevId) : -1;
+    result.splice(at >= 0 ? at + 1 : result.length, 0, clone(def));
+  });
+  return result;
+}
+
+export function useLayout() {
+  const [views, setViews] = useState<DashView[]>(() => withRows(clone(defaultViews)));
+  const [loaded, setLoaded] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const saveTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Load saved layout (falls back to defaults on 204/error).
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(ENDPOINT);
+        if (res.ok && res.status !== 204) {
+          const data = (await res.json()) as DashView[];
+          if (!cancelled && Array.isArray(data) && data.length) {
+            setViews(withRows(mergeNewDefaultPages(data)));
+          }
+        }
+      } catch {
+        /* keep defaults */
+      } finally {
+        if (!cancelled) setLoaded(true);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const persist = useCallback((next: DashView[]) => {
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    setSaving(true);
+    // Rebuild the legacy `sections` from the canonical `rows` before saving so
+    // the on-disk file never carries stale sections (edits only touch `rows`).
+    const payload = syncSections(next);
+    saveTimer.current = setTimeout(async () => {
+      try {
+        await fetch(ENDPOINT, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(payload),
+        });
+      } catch {
+        /* ignore */
+      } finally {
+        setSaving(false);
+      }
+    }, 500);
+  }, []);
+
+  /** Apply a mutation to one view, update state, and queue a save. */
+  const mutateView = useCallback(
+    (viewId: string, fn: (view: DashView) => void) => {
+      setViews((prev) => {
+        const next = clone(prev);
+        const v = next.find((x) => x.id === viewId);
+        if (v) {
+          if (!v.rows) v.rows = [];
+          fn(v);
+        }
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  // ── Bulk (used by drag-and-drop to commit a whole reorder) ──
+  const setRows = useCallback(
+    (viewId: string, rows: DashRow[]) => {
+      mutateView(viewId, (v) => {
+        v.rows = rows;
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Rows ──
+  const addRow = useCallback(
+    (viewId: string) => {
+      mutateView(viewId, (v) => {
+        v.rows!.push({ title: '', columns: [{ title: '', entities: [] }] });
+      });
+    },
+    [mutateView],
+  );
+
+  const removeRow = useCallback(
+    (viewId: string, rowIdx: number) => {
+      mutateView(viewId, (v) => {
+        v.rows!.splice(rowIdx, 1);
+      });
+    },
+    [mutateView],
+  );
+
+  const renameRow = useCallback(
+    (viewId: string, rowIdx: number, title: string) => {
+      mutateView(viewId, (v) => {
+        if (v.rows![rowIdx]) v.rows![rowIdx].title = title;
+      });
+    },
+    [mutateView],
+  );
+
+  const moveRow = useCallback(
+    (viewId: string, fromIdx: number, toIdx: number) => {
+      mutateView(viewId, (v) => {
+        const [r] = v.rows!.splice(fromIdx, 1);
+        if (r) v.rows!.splice(toIdx, 0, r);
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Columns ──
+  const addColumn = useCallback(
+    (viewId: string, rowIdx: number) => {
+      mutateView(viewId, (v) => {
+        v.rows![rowIdx]?.columns.push({ title: '', entities: [] });
+      });
+    },
+    [mutateView],
+  );
+
+  const removeColumn = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number) => {
+      mutateView(viewId, (v) => {
+        v.rows![rowIdx]?.columns.splice(colIdx, 1);
+      });
+    },
+    [mutateView],
+  );
+
+  const renameColumn = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, title: string) => {
+      mutateView(viewId, (v) => {
+        const col = v.rows![rowIdx]?.columns[colIdx];
+        if (col) col.title = title;
+      });
+    },
+    [mutateView],
+  );
+
+  const setColumnNoCollapse = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, noCollapse: boolean) => {
+      mutateView(viewId, (v) => {
+        const col = v.rows![rowIdx]?.columns[colIdx];
+        if (col) col.noCollapse = noCollapse;
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Tiles ──
+  const cycleTileSize = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, entIdx: number) => {
+      mutateView(viewId, (v) => {
+        const e = v.rows![rowIdx]?.columns[colIdx]?.entities[entIdx];
+        if (!e) return;
+        const cur = e.size ?? '1x1';
+        const i = SIZE_CYCLE.indexOf(cur);
+        e.size = SIZE_CYCLE[(i + 1) % SIZE_CYCLE.length];
+      });
+    },
+    [mutateView],
+  );
+
+  const removeTile = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, entIdx: number) => {
+      mutateView(viewId, (v) => {
+        v.rows![rowIdx]?.columns[colIdx]?.entities.splice(entIdx, 1);
+      });
+    },
+    [mutateView],
+  );
+
+  const addTile = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, entity: RoomEntity) => {
+      mutateView(viewId, (v) => {
+        v.rows![rowIdx]?.columns[colIdx]?.entities.push(entity);
+      });
+    },
+    [mutateView],
+  );
+
+  /** Patch an existing tile's fields (name, icon, size, camera, links, actions…). */
+  const updateTile = useCallback(
+    (viewId: string, rowIdx: number, colIdx: number, entIdx: number, patch: Partial<RoomEntity>) => {
+      mutateView(viewId, (v) => {
+        const e = v.rows![rowIdx]?.columns[colIdx]?.entities[entIdx];
+        if (e) Object.assign(e, patch);
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Scenes (per-view list of scene entity_ids shown in the Scenes card) ──
+  const addScene = useCallback(
+    (viewId: string, entityId: string) => {
+      mutateView(viewId, (v) => {
+        if (!v.scenes) v.scenes = [];
+        if (!v.scenes.includes(entityId)) v.scenes.push(entityId);
+      });
+    },
+    [mutateView],
+  );
+
+  const removeScene = useCallback(
+    (viewId: string, entityId: string) => {
+      mutateView(viewId, (v) => {
+        if (v.scenes) v.scenes = v.scenes.filter((s) => s !== entityId);
+      });
+    },
+    [mutateView],
+  );
+
+  const moveScene = useCallback(
+    (viewId: string, fromIdx: number, toIdx: number) => {
+      mutateView(viewId, (v) => {
+        if (!v.scenes) return;
+        const [s] = v.scenes.splice(fromIdx, 1);
+        v.scenes.splice(toIdx, 0, s);
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Glance summary buttons ──
+  const setGlance = useCallback(
+    (viewId: string, glance: GlanceButtonConfig[]) => {
+      mutateView(viewId, (v) => {
+        v.glance = glance;
+      });
+    },
+    [mutateView],
+  );
+
+  // A glance button's exclusions (e.g. tablet "screen" lights omitted from the
+  // "lights on" count) are global per metric: excluding an entity on one page
+  // hides it from every button of that metric on every page, so the number is
+  // consistent everywhere. The shared set is the union of each button's stored
+  // `exclude` (which `setGlanceExclude` keeps in sync across all pages).
+  const glanceExcludes = useMemo<Partial<Record<GlanceMetric, string[]>>>(() => {
+    const map: Partial<Record<GlanceMetric, string[]>> = {};
+    for (const v of views) {
+      for (const b of v.glance ?? []) {
+        if (!b.exclude?.length) continue;
+        const cur = map[b.metric] ?? (map[b.metric] = []);
+        for (const id of b.exclude) if (!cur.includes(id)) cur.push(id);
+      }
+    }
+    return map;
+  }, [views]);
+
+  /** Set a metric's exclusions globally: every glance button of that metric, on
+   *  every page, gets the same exclude list so the count matches everywhere. */
+  const setGlanceExclude = useCallback(
+    (metric: GlanceMetric, exclude: string[]) => {
+      setViews((prev) => {
+        const next = clone(prev);
+        for (const v of next) {
+          if (!v.glance) continue;
+          for (const b of v.glance) {
+            if (b.metric === metric) {
+              b.exclude = exclude.length ? [...exclude] : undefined;
+            }
+          }
+        }
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  // ── Views (pages) ──
+  /** Append a new empty tile page and return its id so callers can navigate to it. */
+  const addView = useCallback((): string => {
+    const id = `view-${Date.now().toString(36)}`;
+    setViews((prev) => {
+      const next = clone(prev);
+      next.push({
+        id,
+        name: 'New Page',
+        icon: 'mdi-view-dashboard-outline',
+        sections: [],
+        rows: [{ title: '', columns: [{ title: '', entities: [] }] }],
+      });
+      persist(next);
+      return next;
+    });
+    return id;
+  }, [persist]);
+
+  /** Remove a page. The last remaining page is never removed. */
+  const removeView = useCallback(
+    (viewId: string) => {
+      setViews((prev) => {
+        if (prev.length <= 1) return prev;
+        const next = clone(prev).filter((v) => v.id !== viewId);
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  const renameView = useCallback(
+    (viewId: string, name: string) => {
+      mutateView(viewId, (v) => {
+        v.name = name;
+      });
+    },
+    [mutateView],
+  );
+
+  const updateViewIcon = useCallback(
+    (viewId: string, icon: string) => {
+      mutateView(viewId, (v) => {
+        v.icon = icon;
+      });
+    },
+    [mutateView],
+  );
+
+  const moveView = useCallback(
+    (fromIdx: number, toIdx: number) => {
+      setViews((prev) => {
+        if (toIdx < 0 || toIdx >= prev.length || fromIdx === toIdx) return prev;
+        const next = clone(prev);
+        const [v] = next.splice(fromIdx, 1);
+        next.splice(toIdx, 0, v);
+        persist(next);
+        return next;
+      });
+    },
+    [persist],
+  );
+
+  /** Switch a page between a normal tile grid and the auto "Now Playing" media view. */
+  const setViewKind = useCallback(
+    (viewId: string, kind: DashView['kind']) => {
+      mutateView(viewId, (v) => {
+        if (kind === 'tiles') delete v.kind;
+        else v.kind = kind;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Hide/show a specific media_player on a `kind: 'media'` page. */
+  /** Hide/show media_player(s) on a `kind: 'media'` page. Pass all of a device's
+   *  member entity_ids so the whole device toggles together. With `hidden`
+   *  omitted it toggles based on the first id's current state. */
+  const toggleMediaExclude = useCallback(
+    (viewId: string, entityId: string | string[], hidden?: boolean) => {
+      const ids = Array.isArray(entityId) ? entityId : [entityId];
+      mutateView(viewId, (v) => {
+        const set = new Set(v.mediaExclude ?? []);
+        const makeHidden = hidden ?? !set.has(ids[0]);
+        for (const id of ids) {
+          if (makeHidden) set.add(id);
+          else set.delete(id);
+        }
+        v.mediaExclude = [...set];
+      });
+    },
+    [mutateView],
+  );
+
+  /** Toggle the Music Assistant search button on a `kind: 'media'` page. */
+  const toggleMediaSearch = useCallback(
+    (viewId: string) => {
+      mutateView(viewId, (v) => {
+        if (v.mediaHideSearch) delete v.mediaHideSearch;
+        else v.mediaHideSearch = true;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Manually merge the given media_player entity_ids into one device, folding in
+   *  any existing merge group that overlaps them. */
+  const mergeMediaDevices = useCallback(
+    (viewId: string, entityIds: string[]) => {
+      mutateView(viewId, (v) => {
+        const existing = v.mediaMerge ?? [];
+        const union = new Set(entityIds);
+        const rest: string[][] = [];
+        for (const g of existing) {
+          if (g.some((id) => union.has(id))) g.forEach((id) => union.add(id));
+          else rest.push(g);
+        }
+        rest.push([...union]);
+        v.mediaMerge = rest;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Split a manually-merged device back apart (remove merge groups overlapping
+   *  any of the given entity_ids). */
+  const unmergeMediaDevices = useCallback(
+    (viewId: string, entityIds: string[]) => {
+      mutateView(viewId, (v) => {
+        if (!v.mediaMerge) return;
+        const ids = new Set(entityIds);
+        v.mediaMerge = v.mediaMerge.filter((g) => !g.some((id) => ids.has(id)));
+        if (!v.mediaMerge.length) delete v.mediaMerge;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Set the media page tile width. */
+  const setMediaTileSize = useCallback(
+    (viewId: string, size: DashView['mediaTileSize']) => {
+      mutateView(viewId, (v) => {
+        if (!size || size === 'medium') delete v.mediaTileSize;
+        else v.mediaTileSize = size;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Toggle whether synchronized speaker groups are collapsed to one card
+   *  (default) or shown as separate cards on a `kind: 'media'` page. */
+  const toggleMediaSplitGroups = useCallback(
+    (viewId: string) => {
+      mutateView(viewId, (v) => {
+        if (v.mediaSplitGroups) delete v.mediaSplitGroups;
+        else v.mediaSplitGroups = true;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Patch artwork settings for every entity that belongs to a media device. */
+  const updateMediaDevices = useCallback(
+    (viewId: string, entityIds: string[], patch: Partial<MediaTileConfig>) => {
+      mutateView(viewId, (v) => {
+        const overrides = applyMediaOverride(v.mediaOverrides ?? {}, entityIds, patch);
+        if (Object.keys(overrides).length === 0) delete v.mediaOverrides;
+        else v.mediaOverrides = overrides;
+      });
+    },
+    [mutateView],
+  );
+
+  // ── Per-board header widget visibility ──
+  const setHeaderVisibility = useCallback(
+    (viewId: string, patch: Partial<Pick<DashView, 'hideGreeting' | 'hideWeather' | 'hidePeople'>>) => {
+      mutateView(viewId, (v) => {
+        for (const k of ['hideGreeting', 'hideWeather', 'hidePeople'] as const) {
+          if (k in patch) {
+            if (patch[k]) v[k] = true;
+            else delete v[k];
+          }
+        }
+      });
+    },
+    [mutateView],
+  );
+
+  // ── NOC (enterprise servers overview) ──
+  /** Replace the whole NOC config for a sensors view. */
+  const setNoc = useCallback(
+    (viewId: string, noc: NocConfig | undefined) => {
+      mutateView(viewId, (v) => {
+        if (!noc) delete v.noc;
+        else v.noc = noc;
+      });
+    },
+    [mutateView],
+  );
+
+  /** Append a blank NOC node and return its id. */
+  const addNocNode = useCallback(
+    (viewId: string): string => {
+      const id = `node-${Date.now().toString(36)}`;
+      mutateView(viewId, (v) => {
+        if (!v.noc) v.noc = { nodes: [] };
+        v.noc.nodes.push({ id, name: 'New Device', icon: 'mdi-server', accent: '#3b82f6', metrics: [] });
+      });
+      return id;
+    },
+    [mutateView],
+  );
+
+  const removeNocNode = useCallback(
+    (viewId: string, nodeId: string) => {
+      mutateView(viewId, (v) => {
+        if (v.noc) v.noc.nodes = v.noc.nodes.filter((n) => n.id !== nodeId);
+      });
+    },
+    [mutateView],
+  );
+
+  const moveNocNode = useCallback(
+    (viewId: string, fromIdx: number, toIdx: number) => {
+      mutateView(viewId, (v) => {
+        if (!v.noc) return;
+        if (toIdx < 0 || toIdx >= v.noc.nodes.length) return;
+        const [n] = v.noc.nodes.splice(fromIdx, 1);
+        v.noc.nodes.splice(toIdx, 0, n);
+      });
+    },
+    [mutateView],
+  );
+
+  /** Patch a NOC node's own fields (name, sub, icon, accent, pill/status entities…). */
+  const updateNocNode = useCallback(
+    (viewId: string, nodeId: string, patch: Partial<NocNode>) => {
+      mutateView(viewId, (v) => {
+        const n = v.noc?.nodes.find((x) => x.id === nodeId);
+        if (n) Object.assign(n, patch);
+      });
+    },
+    [mutateView],
+  );
+
+  const addNocMetric = useCallback(
+    (viewId: string, nodeId: string, entityId: string) => {
+      mutateView(viewId, (v) => {
+        const n = v.noc?.nodes.find((x) => x.id === nodeId);
+        if (!n) return;
+        const id = `m-${Date.now().toString(36)}-${n.metrics.length}`;
+        const primaryCount = n.metrics.filter((m) => m.primary).length;
+        n.metrics.push({ id, entity_id: entityId, label: '', primary: primaryCount < 3 });
+      });
+    },
+    [mutateView],
+  );
+
+  const updateNocMetric = useCallback(
+    (viewId: string, nodeId: string, metricId: string, patch: Partial<NocMetric>) => {
+      mutateView(viewId, (v) => {
+        const m = v.noc?.nodes.find((x) => x.id === nodeId)?.metrics.find((y) => y.id === metricId);
+        if (m) Object.assign(m, patch);
+      });
+    },
+    [mutateView],
+  );
+
+  const removeNocMetric = useCallback(
+    (viewId: string, nodeId: string, metricId: string) => {
+      mutateView(viewId, (v) => {
+        const n = v.noc?.nodes.find((x) => x.id === nodeId);
+        if (n) n.metrics = n.metrics.filter((m) => m.id !== metricId);
+      });
+    },
+    [mutateView],
+  );
+
+  /** Set the watched Docker container entity_ids on a NOC (server) node. */
+  const setNocDockerWatch = useCallback(
+    (viewId: string, nodeId: string, entityIds: string[]) => {
+      mutateView(viewId, (v) => {
+        const n = v.noc?.nodes.find((x) => x.id === nodeId);
+        if (!n) return;
+        if (entityIds.length) n.dockerWatch = entityIds;
+        else delete n.dockerWatch;
+      });
+    },
+    [mutateView],
+  );
+
+  const resetLayout = useCallback(() => {
+    setViews(withRows(clone(defaultViews)));
+    if (saveTimer.current) clearTimeout(saveTimer.current);
+    setSaving(true);
+    fetch(ENDPOINT, { method: 'DELETE' }).finally(() => setSaving(false));
+  }, []);
+
+  /** Replace the layout with a minimal, generic starter so a new user can build
+   *  from a clean slate with no code: one empty Home page plus a zero-config
+   *  Media page that auto-fills with whatever is playing. */
+  const startBlank = useCallback(() => {
+    const blank: DashView[] = [
+      {
+        id: 'main',
+        name: 'Home',
+        icon: 'mdi-home',
+        sections: [],
+        rows: [{ title: '', columns: [{ title: '', entities: [] }] }],
+      },
+      {
+        id: 'media',
+        name: 'Media',
+        icon: 'mdi-speaker',
+        kind: 'media',
+        sections: [],
+      },
+    ];
+    setViews(withRows(clone(blank)));
+    persist(withRows(clone(blank)));
+  }, [persist]);
+
+  /** Serialize the current dashboard to a pretty JSON string for export/download.
+   *
+   *  The file is a self-describing backup bundling BOTH halves of a user's
+   *  configuration so a restore reproduces the dashboard exactly:
+   *    • `views`    — the canonical `rows` (real, edited tile layout, incl. every
+   *                   NOC node/pill/panel and per-board header toggles). Legacy
+   *                   `sections` are rebuilt from `rows` so the file is internally
+   *                   consistent (earlier this stripped `rows` and shipped stale
+   *                   `sections`, silently dropping tiles).
+   *    • `settings` — appearance preferences (theme, accent, weather source,
+   *                   ambient/compact toggles, date & duration formats). The
+   *                   connection (URL/token) is deliberately excluded — secrets
+   *                   never travel in a shareable file.
+   *  Older exports were a bare `views` array; `importLayout` still accepts those. */
+  const exportLayout = useCallback(() => {
+    const backup = {
+      _type: 'glance-dashboard-backup',
+      version: 1,
+      exportedAt: new Date().toISOString(),
+      settings: getExportableSettings(),
+      views: syncSections(views),
+    };
+    return JSON.stringify(backup, null, 2);
+  }, [views]);
+
+  /** Replace the entire dashboard from imported JSON. Accepts either the modern
+   *  wrapped backup object `{ settings, views }` or a legacy bare `views` array
+   *  (or an already-parsed array). Appearance settings, when present, are applied
+   *  before the layout so the restored board matches the original look. */
+  const importLayout = useCallback(
+    (data: string | DashView[]) => {
+      const parsed = typeof data === 'string' ? JSON.parse(data) : data;
+
+      let viewsRaw: unknown;
+      let settingsRaw: unknown;
+      if (Array.isArray(parsed)) {
+        viewsRaw = parsed; // legacy bare-array export
+      } else if (
+        parsed &&
+        typeof parsed === 'object' &&
+        Array.isArray((parsed as { views?: unknown }).views)
+      ) {
+        viewsRaw = (parsed as { views: unknown }).views;
+        settingsRaw = (parsed as { settings?: unknown }).settings;
+      } else {
+        throw new Error('Unrecognized file — expected a Glance layout export.');
+      }
+
+      if (!Array.isArray(viewsRaw) || viewsRaw.length === 0) {
+        throw new Error('Layout must be a non-empty array of views.');
+      }
+      if (!viewsRaw.every((v) => v && typeof (v as DashView).id === 'string')) {
+        throw new Error('Each view needs a string "id".');
+      }
+
+      if (settingsRaw) applyImportedSettings(settingsRaw);
+      const next = withRows(viewsRaw as DashView[]);
+      setViews(next);
+      persist(next);
+    },
+    [persist],
+  );
+
+  return {
+    views,
+    loaded,
+    saving,
+    setRows,
+    addRow,
+    removeRow,
+    renameRow,
+    moveRow,
+    addColumn,
+    removeColumn,
+    renameColumn,
+    setColumnNoCollapse,
+    cycleTileSize,
+    removeTile,
+    addTile,
+    updateTile,
+    addScene,
+    removeScene,
+    moveScene,
+    setGlance,
+    glanceExcludes,
+    setGlanceExclude,
+    addView,
+    removeView,
+    renameView,
+    updateViewIcon,
+    moveView,
+    setViewKind,
+    toggleMediaExclude,
+    toggleMediaSearch,
+    mergeMediaDevices,
+    unmergeMediaDevices,
+    setMediaTileSize,
+    toggleMediaSplitGroups,
+    updateMediaDevices,
+    setHeaderVisibility,
+    setNoc,
+    addNocNode,
+    removeNocNode,
+    moveNocNode,
+    updateNocNode,
+    addNocMetric,
+    updateNocMetric,
+    removeNocMetric,
+    setNocDockerWatch,
+    resetLayout,
+    startBlank,
+    exportLayout,
+    importLayout,
+  };
+}

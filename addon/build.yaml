@@ -1,0 +1,7 @@
+build_from:
+  aarch64: ghcr.io/hassio-addons/base:stable
+  amd64: ghcr.io/hassio-addons/base:stable
+  armv7: ghcr.io/hassio-addons/base:stable
+labels:
+  org.opencontainers.image.title: Dashboard Casa Diana
+  org.opencontainers.image.source: https://github.com/AymanNass/home-assistant-diana
